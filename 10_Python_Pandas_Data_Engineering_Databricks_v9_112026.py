@@ -1,0 +1,1887 @@
+# Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# dependencies = [
+#   "\"pandas>=2.0,<4\"",
+#   "\"openpyxl>=3.1\"",
+#   "\"pyarrow>=13\"",
+# ]
+# ///
+# MAGIC %md
+# MAGIC # Pandas for data engineering: from first Series to a reliable pipeline
+# MAGIC
+# MAGIC **Audience:** beginner through advanced Python/data engineering learners. **Format:** instructor-led, runnable top to bottom. All names, orders, and values are synthetic.
+# MAGIC
+# MAGIC **Learning path**
+# MAGIC 1. Understand Series, DataFrames, indexes, data types, and selection.
+# MAGIC 2. Create and ingest tables from Python objects, CSV, delimited text, fixed-width text, Excel, JSON, and JSON Lines.
+# MAGIC 3. Profile, cleanse, validate, quarantine, transform, join, and aggregate data.
+# MAGIC 4. Apply practical patterns: deduplication, event-time windows, slowly changing dimensions, incremental processing, and reconciliation.
+# MAGIC
+# MAGIC **Run instructions:** Import this `.py` file into a Databricks workspace as a **SOURCE** notebook, attach Python compute, and select **Run all**. Cells depend on earlier cells; rerun from the start after changing a source cell. Outputs are produced during execution, not stored in the notebook.
+# MAGIC
+# MAGIC Before running, upload all 12 files from the companion `sample_data` folder to `/Volumes/workspace/default/mydefaultvolume/input/pandas/`. Ensure `/Volumes/workspace/default/mydefaultvolume/output/pandas/` exists and the compute identity can read the inputs and read and write the outputs. The notebook does not generate source files. The supplied synthetic files and their contents are required for the fixture-specific assertions.
+# MAGIC
+# MAGIC **Dependencies:** The setup cell uses Databricks `%pip` to ensure compatible pandas, `openpyxl` (Excel), and `pyarrow` (Parquet, ORC, Feather) versions are available, installing missing packages or upgrading versions below the specified minimum. Already-suitable packages are normally left in place. The following cell restarts Python before the lesson to load the installed versions; this clears Python variables from earlier work in this notebook. Installing packages requires permission and access to a configured package source. Setup failures stop the run and must be resolved rather than ignored.
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Environment setup
+# MAGIC Run the next cells before importing pandas. `%pip` manages notebook-scoped packages, not source data files. The version ranges require pandas 2.x or 3.x, openpyxl 3.1 or later, and pyarrow 13 or later; pandas itself also installs its own dependencies. The Python restart applies library changes and clears existing notebook Python state. Notebook-scoped libraries may need to be reinstalled after a compute session ends.
+
+# COMMAND ----------
+
+# MAGIC %pip install "pandas>=2.0,<4" "openpyxl>=3.1" "pyarrow>=13"
+
+# COMMAND ----------
+
+# Restart before creating lesson variables so newly installed packages are loaded.
+dbutils.library.restartPython()
+
+# COMMAND ----------
+
+# Load file-handling tools and pandas for tabular data.
+import json
+
+# Make BytesIO available to the following notebook cells.
+from io import BytesIO
+
+# Make Path available to the following notebook cells.
+from pathlib import Path
+
+# Make uuid4 available to the following notebook cells.
+from uuid import uuid4
+
+# Make pandas available to the following notebook cells.
+import pandas as pd
+
+# Widen printed tables so students can see more columns in the output.
+pd.set_option("display.max_columns", 30)
+
+# Call pd.set_option with the stated inputs.
+pd.set_option("display.width", 140)
+
+# Display pandas together with the values supplied below.
+print("pandas:", pd.__version__)
+
+# Display Sample data is synthetic; amounts are illustrative, not financial advice. together with the values supplied below.
+print("Sample data is synthetic; amounts are illustrative, not financial advice.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 1. Locate and check the source files
+# MAGIC A data engineer often receives business facts through different interfaces. The provided files are *small, independent examples*, not multiple copies of one canonical dataset. The orders CSV deliberately contains duplicates and invalid values so that later quality rules have something meaningful to catch.
+# MAGIC
+# MAGIC `Path` joins the volume directory and each filename. Upload the companion sample files unchanged before running and create the output directory separately. The check below reports missing files or output directory; it does not create or modify them. CSV/text files use UTF-8 except the explicitly named Windows-1252 example. The Excel file has two sheets; JSON Lines has one complete JSON object per line.
+
+# COMMAND ----------
+
+# Point every input reader at the supplied Unity Catalog volume directory.
+data_dir = Path("/Volumes/workspace/default/mydefaultvolume/input/pandas/")
+
+# Set output_dir: construct a filesystem path without reading or writing it.
+output_dir = Path("/Volumes/workspace/default/mydefaultvolume/output/pandas/")
+
+# Set required_files: collect the explicitly listed values.
+required_files = [
+    "orders.csv", "customers.csv", "products_semicolon.txt", "shipments_pipe.txt",
+    "inventory_tabs.tsv", "sensor_multidelimiter.txt", "employees_no_header.txt",
+    "employees_windows1252.csv", "stores_fixed_width.txt", "events.jsonl",
+    "web_orders.json", "sales_targets.xlsx",
+]
+# Fail before the lesson starts if the volume is inaccessible or files are absent.
+missing_files = [name for name in required_files if not (data_dir / name).is_file()]
+
+# Run this branch only when missing_files is true.
+if missing_files:
+
+    # Stop with the explicit error shown when this condition is met.
+    raise FileNotFoundError(
+        f"Missing or inaccessible input files in {data_dir}: {', '.join(missing_files)}. "
+        "Upload the companion sample_data files and check volume access permissions."
+    )
+
+# Run this branch only when not output_dir.is_dir() is true.
+if not output_dir.is_dir():
+
+    # Stop with the explicit error shown when this condition is met.
+    raise FileNotFoundError(
+        f"Output directory does not exist or is inaccessible: {output_dir}. "
+        "Create it in the volume and check access permissions."
+    )
+
+# Display Reading sample files from together with the values supplied below.
+print("Reading sample files from:", data_dir)
+
+# Display Writing lesson output to together with the values supplied below.
+print("Writing lesson output to:", output_dir)
+
+# Display the result of '\n'.join(required_files) for inspection.
+print("\n".join(required_files))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 2. What is a Series?
+# MAGIC Think of a **Series** as one labeled column of a spreadsheet: the values are the column's contents, and the index is a set of row labels. A Series has a single dtype; pandas also supports nullable dtypes such as `Int64` and `string`. Missing values are not automatically zeros.
+# MAGIC
+# MAGIC In data engineering, a Series might represent delivery times, customer IDs, or a quality flag. Vectorized operations express a rule across the whole column without writing a Python loop.
+# MAGIC
+# MAGIC **Arguments used below:** `pd.Series(data, index=..., name=...)` takes values as its first argument; `index` labels each value and `name` labels the resulting column. `mean()` computes the mean of nonmissing values. For example, `pd.Series([5, 7], index=["A", "B"], name="days")` maps A to 5 and B to 7.
+
+# COMMAND ----------
+
+# Associate each delivery value with an order label and give the Series a name.
+delivery_days = pd.Series([2, 4, 3], index=["order-A", "order-B", "order-C"], name="delivery_days")
+# delivery_days = pd.Series([2, 4, 3], name="delivery_days")
+print("Series:\n", delivery_days)
+
+# Display Labels together with the values supplied below.
+print("Labels:", delivery_days.index.tolist(), "| dtype:", delivery_days.dtype)
+# Add one to every value at once; mean() summarizes all nonmissing values.
+print("Days with one-day delay:\n", delivery_days + 1)
+
+# Display Average delivery days together with the values supplied below.
+print("Average delivery days:", delivery_days.mean())
+
+# Inspect the python object type.
+type(delivery_days)
+
+# Display the result of delivery_days['order-A'] for inspection.
+print(delivery_days["order-A"])
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Create Series in several ways
+# MAGIC A list or tuple gets a default integer index; a dictionary uses its keys as labels; a scalar is repeated for an explicit index. Selecting a DataFrame column and reading a file can also produce a Series. Nullable integers retain missing values as `<NA>` instead of forcing an ordinary integer column to represent a missing number.
+# MAGIC
+# MAGIC **Options used:** `name="units"` names the Series; `index=["A", "B", "C"]` supplies the scalar's three labels; `dtype="Int64"` selects nullable integers. In `read_csv(path, dtype={"customer_id": "string"})`, the first argument is the source path and the `dtype` mapping keeps that column as text. Use `dtype` for IDs so leading zeroes survive.
+
+# COMMAND ----------
+
+# Lists get a positional index; dictionary keys become labels.
+from_list = pd.Series([10, 20, 30], name="units")
+
+# Set from_dict: construct a labeled one-dimensional Series.
+from_dict = pd.Series({"North": 120, "South": 80}, name="sales")
+# A scalar is repeated for each supplied label; a tuple also supplies values.
+from_scalar = pd.Series(0, index=["A", "B", "C"], name="initial_count")
+
+# Set from_tuple: construct a labeled one-dimensional Series.
+from_tuple = pd.Series((1.5, 2.5), name="weight")
+# Nullable Int64 supports both whole numbers and a missing value.
+nullable = pd.Series([1, None, 3], dtype="Int64", name="nullable_units")
+# A single selected DataFrame column is a Series; preserve IDs as strings.
+from_csv_column = pd.read_csv(data_dir / "customers.csv", dtype={"customer_id": "string"})["customer_id"]
+
+# Display List together with the values supplied below.
+print("List:\n", from_list, "\nDictionary:\n", from_dict)
+
+# Display Scalar together with the values supplied below.
+print("Scalar:\n", from_scalar, "\nTuple:\n", from_tuple)
+
+# Display Nullable together with the values supplied below.
+print("Nullable:\n", nullable, "\nColumn from CSV:\n", from_csv_column)
+
+# Display the Python type of from_csv_column.
+print(type(from_csv_column))
+
+# COMMAND ----------
+
+# Set from_csv_column: select the specified labels or positions from pd.read_csv(data_dir / 'customers.csv', dt....
+from_csv_column = pd.read_csv(data_dir / "customers.csv", dtype={"customer_id": "string"})["customer_id"]
+# from_csv_column = pd.read_csv(data_dir / "customers.csv", dtype={"customer_id": "string"})
+# print("List:\n", from_list, "\nDictionary:\n", from_dict)
+# print("Scalar:\n", from_scalar, "\nTuple:\n", from_tuple)
+# print("Nullable:\n", nullable, "\nColumn from CSV:\n", from_csv_column)
+type(from_csv_column)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Inspect Python object types and render small tables
+# MAGIC `type` identifies whether a value is a Series, DataFrame, or string. In a Databricks notebook `display(df)` offers an interactive table; `print(df)` works in a plain Python environment too. `to_string(index=False)` creates text for a small log or report, not a structured data exchange format. Do not log sensitive fields or convert huge tables into strings.
+# MAGIC
+# MAGIC **Option:** `to_string(index=False)` omits row labels from the rendered text; `index=True` would include them. It does not change the original DataFrame.
+
+# COMMAND ----------
+
+# A selected column is a Series, its containing table is a DataFrame,
+# and to_string renders text without changing either object.
+type_example = pd.DataFrame({"region": ["North", "South"], "orders": [3, 5]})
+
+# Set rendered_table: render the table as text for display.
+rendered_table = type_example.to_string(index=False)
+# rendered_table = type_example.to_string()
+print("Column type:", type(type_example["orders"]))
+
+# Display Table type together with the values supplied below.
+print("Table type:", type(type_example), "| rendered type:", type(rendered_table))
+
+# Display Small text report together with the values supplied below.
+print("Small text report:\n", rendered_table)
+# Databricks supplies display; standard Python environments may not have it.
+if "display" in globals():
+
+    # Call display with the stated inputs.
+    display(type_example)
+
+# COMMAND ----------
+
+# Display the result of globals().keys() for inspection.
+print(globals().keys())
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Index alignment: labels matter
+# MAGIC Imagine adding two price lists by product name. Pandas matches labels, not just row positions. A label missing on either side produces a missing result. This is helpful for business keys, but surprising if two independent columns happen to have different indexes. `loc` selects **labels**; `iloc` selects **positions**.
+# MAGIC
+# MAGIC **Option:** `jan.add(feb, fill_value=0)` treats a value missing on one side as zero before adding. This is a business assumption; if both sides are missing, the result remains missing.
+
+# COMMAND ----------
+
+# Addition matches the fruit labels, even when their positions differ.
+jan = pd.Series({"apple": 10, "banana": 20})
+
+# Set feb: construct a labeled one-dimensional Series.
+feb = pd.Series({"banana": 5, "cherry": 7})
+
+# Display Aligned addition together with the values supplied below.
+print("Aligned addition:\n", jan + feb)
+# fill_value=0 supplies zero for a label absent on one side of this addition.
+print("Treat absent labels as zero:\n", jan.add(feb, fill_value=0))
+# loc uses the label; iloc uses the zero-based position.
+print("Label banana:", jan.loc["banana"], "| first position:", jan.iloc[0])
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 3. What is a DataFrame?
+# MAGIC A **DataFrame** is a labeled two-dimensional table: rows are records and columns are attributes. Think of a spreadsheet with a header. A critical engineering question is **grain**: what does one row represent? In the order example the grain is *one order line*, identified by `(order_id, line_id)`, not an entire order.
+# MAGIC
+# MAGIC A DataFrame's index is useful for alignment and selection, but it is not automatically a unique business key or a database primary key.
+# MAGIC
+# MAGIC **Arguments:** `pd.DataFrame(data, columns=["name", "orders"])` takes column-oriented or row-oriented `data`; `columns` supplies or selects column names in the specified order. For row lists, the first value maps to `name` and the second to `orders`.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC Types of Data Formats
+# MAGIC * Structured - Fixed storage format schema and easily readable by human (SQl Table, excel file)
+# MAGIC * Semistructured - Dynamic Schema and with limited readable flexibility ( JSon, XML)
+# MAGIC * Unstructured -  No Fixed structure ( Image, Audio File, Video File)
+
+# COMMAND ----------
+
+from_rows=[["Asha",2],["Rame",5]]
+df=pd.DataFrame(from_rows,columns=["name","orders"])
+display(df)
+
+# COMMAND ----------
+
+# greater than 1
+# 2 = 2*1
+# 5= 1*5 
+
+# COMMAND ----------
+
+print(list(range(2,2)))
+
+# COMMAND ----------
+
+def func_even_odd(numbers):
+    prime_list=[] 
+    other_list=[]
+    for i in numbers:
+        if i>1:
+            prime_flag=True
+            for j in range(2,i):
+                if i%j==0:
+                    prime_flag=False
+                    break
+            
+            if prime_flag==True:
+                prime_list.append(i)
+            else:
+                other_list.append(i)
+        else:            
+            other_list.append(i)
+        
+    return prime_list,other_list
+
+list_numbers = list(range(1,10))
+func_even_odd(list_numbers)
+
+
+# COMMAND ----------
+
+print(list(range(2, 3)))
+
+# COMMAND ----------
+
+semistructured_example= {"name": ["Asha", "Ben","Naveen"], "orders": [3, 5,6],"Address": ["123 Main Street",None, "456 Oak Avenue"]}
+df=pd.DataFrame(semistructured_example)
+print(df)
+
+array1=[{"name": "Asha", "orders": 3}, {"name": "Ben", "orders": 5,"address": "456, Hyderabad","Address": "500046, Hyderabad"}, {"name": "Charlie", "orders": 2,"Address": "123, Hyderabad"}]
+array2=[{"name": "Asha", "orders": 3}, {"name": "Ben", "orders": 5,"Address": "456, Hyderabad"}, {"name": "Charlie", "orders": 2,"Address": "123, Hyderabad"}]
+df_array1=pd.DataFrame(array1)
+df_array2=pd.DataFrame(array2)
+print(df_array1)
+print(df_array2)
+a=''
+
+
+
+# COMMAND ----------
+
+from_rows = pd.DataFrame([["Asha", 3], ["Ben", 5,"123, Hyderabad"]], columns=["name", "orders","Address"])
+print(from_rows)
+
+# COMMAND ----------
+
+# Build the same table from columns, record dictionaries, or lists of row values.
+from_columns = pd.DataFrame({"name": ["Asha", "Ben"], "orders": [3, 5]})
+
+print(from_columns)
+
+# Set from_records: construct a two-dimensional DataFrame.
+from_records = pd.DataFrame([{"name": "Asha", "orders": 3}, {"name": "Ben", "orders": 5}])
+
+# Set from_rows: construct a two-dimensional DataFrame.
+from_rows = pd.DataFrame([["Asha", 3], ["Ben", 5]], columns=["name", "orders"])
+# Series inputs align by their index labels, not merely by their positions.
+from_series = pd.DataFrame({"orders": pd.Series({"North": 3, "South": 5}),
+                            "returns": pd.Series({"North": 1, "South": 0})})
+
+# Display Dictionary of columns together with the values supplied below.
+print("Dictionary of columns:\n", from_columns)
+
+# Display List of dictionaries together with the values supplied below.
+print("List of dictionaries:\n", from_records)
+
+# Display Rows with explicit columns together with the values supplied below.
+print("Rows with explicit columns:\n", from_rows)
+
+# Display Aligned Series together with the values supplied below.
+print("Aligned Series:\n", from_series)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 4. Ingest files: the boundary between the outside world and a table
+# MAGIC ### CSV: read raw values without losing evidence
+# MAGIC `read_csv` accepts a path and parsing options. Read identifiers and dirty fields as strings first: `001` is an identifier, not the number `1`; invalid numbers should remain visible for quality checks. Here `keep_default_na=False` preserves literal text including blank fields. In another source, decide explicitly which strings (for example `NULL`) should be treated as missing.
+# MAGIC
+# MAGIC Specifying a schema and encoding is safer than relying on inference. A DataFrame holds in-memory data on the driver; reading a huge CSV this way can exhaust driver memory.
+# MAGIC
+# MAGIC **`read_csv` arguments used:** the first argument is the source path; `dtype="string"` reads every field as text; `keep_default_na=False` preserves empty strings and default NA tokens as text; `encoding="utf-8"` decodes bytes. For example, `"001"` stays `"001"` rather than becoming the integer `1`. A specified encoding must match the source contract.
+
+# COMMAND ----------
+
+csv_df=pd.read_csv(data_dir / "orders.csv")
+display(csv_df)
+csv_df.info()
+
+# COMMAND ----------
+
+# this is to create spark DF from pandas df
+spark_df=spark.createDataFrame(csv_df)
+
+# COMMAND ----------
+
+spark_df.show(5)
+
+# COMMAND ----------
+
+# Pandas Parser Engines
+# C Engine - This is the fastest engine and default engine which is used to handle single delimiter with out any rgex expresssions and load data in chunks
+# python engine - This is little slower Engine which is used to handle multiple delimiters with rgex expressions and load data in chunks
+# pyarrow - This is the fastest engine which is used to handle single delimiter with out any rgex expresssions and load data in chunks from columnar files like parquet,avro
+#openxyl - This is used to process excel files
+
+
+# COMMAND ----------
+
+raw_orders = pd.read_csv(data_dir / "orders.csv", dtype="string", keep_default_na=False, encoding="utf-8")
+display(raw_orders)
+raw_orders.info()
+
+# COMMAND ----------
+
+# Keep all incoming columns as strings and preserve empty fields for profiling.
+raw_orders = pd.read_csv(data_dir / "orders.csv", dtype="string", keep_default_na=False, encoding="utf-8")
+
+# Set customers: parse the specified delimited input into pandas objects.
+customers = pd.read_csv(data_dir / "customers.csv", dtype="string", keep_default_na=False, encoding="utf-8")
+
+# Display Rows and columns together with the values supplied below.
+print("Rows and columns:", raw_orders.shape)
+
+# Display First rows together with the values supplied below.
+print("First rows:\n", raw_orders.head(3))
+
+# Display Column types together with the values supplied below.
+print("Column types:\n", raw_orders.dtypes)
+
+# Display Customers together with the values supplied below.
+print("Customers:\n", customers)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Delimited text and fixed-width records
+# MAGIC A delimiter is the character between fields: `;` for the product feed, `|` for shipments, and a tab for inventory. `sep` specifies it. A **multi-character** separator such as `::` requires the Python parser and is interpreted as a regular expression. Regex separators can mishandle quoted fields containing separators; use a format-aware parser or ask the producer to supply a standard format if quoting matters.
+# MAGIC
+# MAGIC Fixed-width files use character positions instead of separators. `colspecs` uses zero-based, end-exclusive slices. Confirm widths and encoding with the provider before parsing.
+# MAGIC
+# MAGIC **Arguments:** `sep=";"`, `sep="|"`, and `sep="\t"` choose semicolon, pipe, and tab respectively; `dtype="string"` preserves the raw text. `sep="::", engine="python"` uses the Python regex parser for a multi-character separator. For `read_fwf`, `colspecs=[(0, 4), (4, 14), (14, 18)]` defines end-exclusive character ranges and `names=[...]` assigns the three columns.
+
+# COMMAND ----------
+
+products = pd.read_csv(data_dir / "products_semicolon.txt",sep=";")
+display(products)
+products.info()
+
+# COMMAND ----------
+
+# Specify each file's separator explicitly; \t represents one tab character.
+products = pd.read_csv(data_dir / "products_semicolon.txt", sep=";", dtype="string")
+
+# Set shipments: parse the specified delimited input into pandas objects.
+shipments = pd.read_csv(data_dir / "shipments_pipe.txt", sep="|", dtype="string")
+
+# Set inventory: parse the specified delimited input into pandas objects.
+inventory = pd.read_csv(data_dir / "inventory_tabs.tsv", sep="\t", dtype="string")
+
+# Display Semicolon together with the values supplied below.
+print("Semicolon:\n", products, "\nPipe:\n", shipments, "\nTab:\n", inventory)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### Multi-character separators and fixed-width records
+# MAGIC `engine="python"` supports the `sep="::"` regular-expression separator. `read_fwf(..., colspecs=[...], names=[...], dtype="string")` reads fixed character positions, assigns column names, and preserves text values.
+
+# COMMAND ----------
+
+sensors = pd.read_csv(data_dir / "sensor_multidelimiter.txt", sep="::", engine="python",dtype="string")
+display(sensors)
+
+# COMMAND ----------
+
+stores = pd.read_fwf(data_dir / "stores_fixed_width.txt", colspecs=[(0, 4), (4, 14), (14, 18)]
+                     , dtype="string",names=["store_id", "region", "stock"])
+display(stores)
+
+print(len(stores["store_id"][0]))
+
+# COMMAND ----------
+
+stores = pd.read_fwf(data_dir / "stores_fixed_width.txt", colspecs=[(0, 9), (14, 18)]
+                     , dtype="string",names=["store_id_region", "stock"])
+display(stores)
+
+print(len(stores["store_id_region"][0]))
+
+# COMMAND ----------
+
+#read csv file with no headers
+df_no_header=pd.read_csv(data_dir/"customers.csv",header=None,names=["customer_id","customer_name","region","signup_date"],skiprows=1)
+display(df_no_header)
+df_no_header=pd.read_csv(data_dir/"customers.csv",header=None,skiprows=1)
+display(df_no_header)
+
+#read only even rows from a file
+df_even_rows=pd.read_csv(data_dir/"customers.csv",header=None,names=["customer_id","customer_name","region","signup_date"],skiprows=lambda x:x%2!=0)
+# display(df_even_rows)
+print(df_even_rows)
+
+# COMMAND ----------
+
+# The multi-character separator needs the Python parser and is treated as regex.
+sensors = pd.read_csv(data_dir / "sensor_multidelimiter.txt", sep="::", engine="python", dtype="string")
+# Fixed-width slices are zero-based and exclude the ending character position.
+stores = pd.read_fwf(data_dir / "stores_fixed_width.txt", colspecs=[(0, 4), (4, 14), (14, 18)],
+                     names=["store_id", "region", "stock"], dtype="string")
+
+# Display Multi-character together with the values supplied below.
+print("Multi-character:\n", sensors, "\nFixed-width:\n", stores)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Headerless feeds and legacy encodings
+# MAGIC `header=0` (the default inferred behavior here) reads the first line as column names. A supplier file with **no** header needs `header=None` and explicit `names`; otherwise its first employee disappears into the column labels. A file's encoding describes how bytes represent text. Use the encoding agreed with the producer: this example contains Windows-1252 bytes and must be read as `windows-1252`.
+# MAGIC
+# MAGIC `latin1` can decode any byte but may silently produce incorrect characters for Windows-1252 punctuation. Never rely on a decoder simply succeeding as proof the encoding is correct. The files are synthetic training fixtures, not real employee data.
+# MAGIC
+# MAGIC **Arguments:** `header=None` says the first line is a record; `names=[...]` names its fields; `sep="|"` chooses the separator. The `dtype={...}` mapping gives identifiers nullable strings and salary nullable `Int64`. `encoding="windows-1252"` selects the character decoder for the separate legacy feed.
+
+# COMMAND ----------
+
+legacy_employees = pd.read_csv(data_dir / "employees_windows1252.csv",encoding="windows-1252", dtype="string")
+display(legacy_employees)
+
+# COMMAND ----------
+
+# The first record is data, not a header; assign an explicit four-column schema.
+employees_feed = pd.read_csv(
+    data_dir / "employees_no_header.txt", sep="|", header=None,
+    names=["employee_id", "employee_name", "department_id", "salary"],
+    dtype={"employee_id": "string", "employee_name": "string",
+           "department_id": "string", "salary": "Int64"},
+)
+# Decode the supplied Windows-1252 source using its declared encoding.
+legacy_employees = pd.read_csv(data_dir / "employees_windows1252.csv", encoding="windows-1252", dtype="string")
+
+# Display Headerless employee feed together with the values supplied below.
+print("Headerless employee feed:\n", employees_feed)
+
+# Display Windows-1252 feed together with the values supplied below.
+print("Windows-1252 feed:\n", legacy_employees)
+
+# Require `len(employees_feed) == 3 and employees_feed.iloc[0]['employee_id'] == 'E001'`; stop if this invariant fails.
+assert len(employees_feed) == 3 and employees_feed.iloc[0]["employee_id"] == "E001"
+
+# Require `legacy_employees.loc[0, 'name'] == 'André'`; stop if this invariant fails.
+assert legacy_employees.loc[0, "name"] == "Andr\u00e9"
+# assert legacy_employees.loc[0, "name"] == "André"
+
+# COMMAND ----------
+
+employees_feed.info()
+
+# COMMAND ----------
+
+legacy_employees = pd.read_csv(data_dir / "employees_windows1252.csv", encoding="windows-1252", dtype="string",index_col=False)
+print(legacy_employees)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Excel: sheets are separate tables
+# MAGIC `read_excel` accepts a sheet name and dtype. Look at sheet names first: spreadsheets may contain multiple business tables. Production spreadsheets can also have merged cells, shifted headers, formulas, and formatting that does not constitute a real schema; agree on a contract with the producer.
+# MAGIC
+# MAGIC **Arguments:** `ExcelFile(path, engine="openpyxl")` opens the workbook using openpyxl; `read_excel(excel_file, sheet_name="Targets")` selects the named worksheet. The example reads `Calendar` separately with the same option.
+
+# COMMAND ----------
+
+# Inspect the workbook, then load each named worksheet as a separate DataFrame.
+excel_file = pd.ExcelFile(data_dir / "sales_targets.xlsx", engine="openpyxl")
+
+# Display Sheets together with the values supplied below.
+print("Sheets:", excel_file.sheet_names)
+
+# Set targets: read the specified Excel worksheet.
+targets = pd.read_excel(excel_file, sheet_name="Targets")
+
+# Set calendar: read the specified Excel worksheet.
+calendar = pd.read_excel(excel_file, sheet_name="Calendar")
+
+# Display Targets together with the values supplied below.
+print("Targets:\n", targets, "\nCalendar:\n", calendar)
+
+# COMMAND ----------
+
+type(targets)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### JSON and JSON Lines
+# MAGIC JSON can be nested: the web order has an object for the customer and a list of items. `json_normalize` flattens nested objects; `record_path` expands item arrays and repeats the parent order ID. The grain changes from **one order** to **one order item**. JSON Lines is different: each line is an independent object, so use `lines=True`.
+# MAGIC
+# MAGIC **Arguments:** `open(encoding="utf-8")` decodes the JSON file; `json_normalize(data, sep=".")` joins nested field names with a dot; `record_path="items"` expands the item list and `meta=["order_id"]` copies the parent key to each item. For `read_json`, `lines=True` parses one JSON object per line and `dtype` preserves the customer ID as text.
+
+# COMMAND ----------
+
+dict1={"name":"Naveen","Location":"Hyderabad"}
+print(dict1)
+print(type(dict1))
+str_dict=json.dumps(dict1) # Converts the dict to String
+print(str_dict)
+print(type(str_dict))
+dict_str=json.loads(str_dict) # converts the string to DIct
+print(dict_str)
+print(type(dict_str))
+
+# COMMAND ----------
+
+with (data_dir / "web_orders.json").open(encoding="utf-8") as file:
+
+    # Assign the result of `json.load(file)` to web_payload.
+    web_payload = json.load(file)
+web_orders = pd.json_normalize(web_payload["orders"], sep=".")
+display(web_orders)
+# wbe_josn_pd=pd.read_json(data_dir / "web_orders.json")
+# display(wbe_josn_pd)
+# web_orders.dtypes
+web_items = pd.json_normalize(web_payload["orders"], record_path="items", meta=["order_id"])
+display(web_items)
+web_items.dtypes
+
+# COMMAND ----------
+
+type(web_payload)
+
+# COMMAND ----------
+
+# Parse the JSON document into a Python dictionary.
+with (data_dir / "web_orders.json").open(encoding="utf-8") as file:
+
+    # Assign the result of `json.load(file)` to web_payload.
+    web_payload = json.load(file)
+# Flatten customer fields at order grain; expand items to one row per item.
+web_orders = pd.json_normalize(web_payload["orders"], sep=".")
+
+# Set web_items: flatten nested JSON into rows and columns.
+web_items = pd.json_normalize(web_payload["orders"], record_path="items", meta=["order_id"])
+# lines=True reads each line as an independent JSON record.
+events = pd.read_json(data_dir / "events.jsonl", lines=True, dtype={"customer_id": "string"})
+
+# Display Order-level JSON together with the values supplied below.
+print("Order-level JSON:\n", web_orders)
+
+# Display Item-level JSON together with the values supplied below.
+print("Item-level JSON:\n", web_items)
+
+# Display JSON Lines together with the values supplied below.
+print("JSON Lines:\n", events)
+
+# COMMAND ----------
+
+events = pd.read_json(data_dir / "events.jsonl",lines=True, dtype={"customer_id": "string"})
+display(events)
+
+# COMMAND ----------
+
+events = pd.read_json(data_dir / "event_missing_keys.json",lines=True)
+display(web_orders)
+
+# COMMAND ----------
+
+events.to_csv(output_dir / "events.csv")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 5. Inspect, select, and filter
+# MAGIC `shape` is `(rows, columns)`; `head`, `sample`, `info`, and `describe` help profile a new source. `isna` sees actual missing values; it does not treat the empty strings intentionally retained above as missing. For reproducible teaching, a sample uses `random_state`.
+# MAGIC
+# MAGIC **Arguments:** `describe(include="all")` includes nonnumeric columns; `sample(n=2, random_state=42)` selects two rows reproducibly; `tail(2)` selects the last two rows. A seed helps reproduce a sample but is not a quality guarantee.
+
+# COMMAND ----------
+
+# Inspect dimensions, schema, distributions, and a reproducible sample.
+print("Shape:", raw_orders.shape)
+
+# Display Columns together with the values supplied below.
+print("Columns:", raw_orders.columns.tolist())
+
+# Call raw_orders.info with the stated inputs.
+raw_orders.info()
+
+# Display Text summary together with the values supplied below.
+print("Text summary:\n", raw_orders.describe(include="all"))
+
+# Display Reproducible sample together with the values supplied below.
+print("Reproducible sample:\n", raw_orders.sample(n=2, random_state=42))
+# head/tail inspect the start and end; count reports nonmissing values per column.
+print("Last two source rows:\n", raw_orders.tail(2))
+
+# Display Nonmissing values per column together with the values supplied below.
+print("Nonmissing values per column:\n", raw_orders.count())
+# Blank strings were preserved at ingestion, so count them explicitly.
+print("Empty order IDs:", raw_orders["order_id"].eq("").sum())
+
+# COMMAND ----------
+
+display(raw_orders)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Select columns and rows
+# MAGIC `df["column"]` returns a Series; `df[["column"]]` returns a DataFrame. Use `loc` for label-based row/column selection and `iloc` for positions. Boolean masks must be parenthesized around each condition; use `&`, `|`, and `~` instead of Python `and`, `or`, and `not`.
+
+# COMMAND ----------
+
+# One column in brackets returns a Series; a list of columns returns a DataFrame.
+print("Series:\n", raw_orders["product"].head())
+
+raw_orders.head(8) # to display top 8 rows
+
+# Display Table together with the values supplied below.
+print("Table:\n", raw_orders[["order_id", "product"]].head())
+
+display(raw_orders)
+# iloc uses zero-based positions and excludes each slice's end.
+print("First two positions:\n", raw_orders.iloc[:2, :3]) # ilcoc[row index, col index] first 2 rows, first 3 columns
+# Combine two Boolean conditions, then select matching rows and named columns.
+filter = (raw_orders["status"] == "completed") & (raw_orders["customer_id"] == "C001")
+
+# Display Completed lines for C001 together with the values supplied below.
+print("Completed lines for C001:\n", raw_orders.loc[filter, ["order_id", "line_id", "product"]])
+
+# Display Known customer IDs together with the values supplied below.
+print("Known customer IDs:", raw_orders["customer_id"].unique())
+
+# COMMAND ----------
+
+(raw_orders["status"] == "completed") & (raw_orders["customer_id"] == "C001")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Concatenate batches versus join entities
+# MAGIC `concat` stacks records from the same schema; it does not look up related records. `merge` joins matching keys horizontally. An outer merge and its indicator expose records present on just one side. A one-to-many or many-to-many join can increase row counts, so always compare counts and validate the expected relationship.
+# MAGIC
+# MAGIC `isin` is a convenient membership test, while `query` expresses a filter as a string. `value_counts` is a quick distribution check, not a substitute for validating allowed values.
+# MAGIC
+# MAGIC **Arguments:** `concat([a, b], ignore_index=True)` stacks batches and creates a new integer index. `value_counts(dropna=False)` includes missing values in the distribution. In `merge(right, on="customer_id", how="outer", indicator=True, validate="one_to_one")`, `right` is the lookup, `on` is its shared key, `how` keeps both sides, `indicator` records origin, and `validate` requires unique keys on both sides.
+
+# COMMAND ----------
+
+# display(customers)
+display(raw_orders)
+
+# COMMAND ----------
+
+# Split the example into two batches, then stack them and reset row labels.
+batch_a = customers.iloc[:2] # columnar index are not mandatory [0:2]
+
+# Set batch_b: select the specified labels or positions from customers.iloc.
+batch_b = customers.iloc[2:]
+
+combined_customers = pd.concat([batch_a, batch_b], ignore_index=False) # union of two dataframes
+
+# Set combined_customers: combine the specified pandas objects.
+# combined_customers = pd.concat([batch_a, batch_b], ignore_index=True)
+
+# Display Stacked customer batches together with the values supplied below.
+print("Stacked customer batches:", len(combined_customers))
+# Filter using query or membership, and inspect counts including missing values.
+print("Northern customers:\n", combined_customers.query("region == 'North'")) # similar to where in SQL
+
+raw_orders.query("status in ['completed', 'shipped'] and quantity == '2'")
+
+# Display Selected customers together with the values supplied below.
+print("Selected customers:\n", customers.loc[customers["customer_id"].isin(["C001", "C003"])])
+
+# Display Raw statuses together with the values supplied below.
+print("Raw statuses:\n", raw_orders["status"].value_counts(dropna=False)) # aggregated counts to get number of cancelled orders and completed orders
+print("Raw statuses and products:\n", raw_orders[["status","product"]].value_counts(dropna=False))
+
+raw_orders['order_id']=raw_orders['order_id'].replace("",pd.NA) #
+print("Raw order_id:\n", raw_orders["order_id"].value_counts(dropna=True))
+
+# COMMAND ----------
+
+display(raw_orders)
+
+# COMMAND ----------
+
+batch_a = customers.iloc[:2]
+print(batch_a)
+batch_b = customers.iloc[2:]
+print(batch_b)
+
+combined_customers = pd.concat([batch_a, batch_b])
+print(combined_customers)
+
+combined_customers_full = pd.concat([customers, customers],ignore_index=True)
+print(combined_customers_full)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Join types: inner, left, right, full outer, and cross
+# MAGIC Consider an employee feed and a department lookup. The feed has one unknown department (`D99`); the lookup has one department with no employees (`D30`). An **inner** join retains only matches. A **left** join retains every employee, a **right** join retains every department, and a **full outer** join retains both unmatched sides. `indicator` makes the unmatched rows visible. `validate="many_to_one"` checks that department IDs on the lookup side are unique.
+# MAGIC
+# MAGIC A **cross join** creates every combination, useful for constructing a small planning grid such as region × month. Its row count is the product of the input sizes: never cross join large datasets without estimating cost. Missing join keys can match in pandas, unlike SQL equality, so reject or handle missing keys explicitly.
+# MAGIC
+# MAGIC **Options:** `on="department_id"` identifies the common key, `how` selects inner/left/right/outer, `validate="many_to_one"` requires unique department keys, and `indicator=True` adds `_merge`. For `how="cross"` no key is supplied: every left row pairs with every right row.
+
+# COMMAND ----------
+
+# An outer join keeps unmatched rows from both sides; _merge identifies their origin.
+customers = pd.DataFrame({"customer_id": ["C001", "C002","C004"],"customer_name":["Naveen","Rajesh","Sunil"],"region":["North","North","South"]})
+orders=pd.DataFrame({
+    "order_id": ["O001", "O002", "O003", "O004"],
+    "customer_id": ["C001", "C002", "C003","C001"],
+    "order_amount": [100, 200, 300,400],
+    "region":["North","North","South","South"]
+})
+# display(orders)
+
+# validate is an optional parameter used to check the relationships bteween the dataframes and forcefully fails incase of violation ("one_to_one","one_to_many","many_to_one","many_to_many")
+
+
+# joined_df=customers.merge(orders, on="customer_id", how="outer")
+# joined_df=customers.merge(orders, on="customer_id", how="inner", indicator=True,validate="one_to_one") # same column name
+# joined_df=customers.merge(orders, on="customer_id", how="inner", indicator=True) # same column name with default suffixes for common column names
+joined_df=customers.merge(orders, on="customer_id", how="inner", indicator=True,suffixes=("_customers","_orders")) # same column name
+# joined_df=customers.merge(orders, left_on="customer_id",right_on="cust_id", how="outer", indicator=True) # different column names
+# joined_df=customers.merge(orders, left_on=["customer_id","region"],right_on=["cust_id","region_name"], how="outer", indicator=True)  # multiple columns join condition
+display(joined_df)
+
+#select a.*,b.col1 from table_a a outer join table_b b on a.col=b.col;
+
+# Display Outer-join coverage together with the values supplied below.
+# print("Outer-join coverage:\n", joined_df)
+
+# COMMAND ----------
+
+# Use the headerless source as the employee fact table; create a tiny department lookup.
+departments = pd.DataFrame({
+    "department_id": ["D10", "D20", "D30"],
+    "department_name": ["Engineering", "Operations", "Finance"],
+})
+
+print(employees_feed["department_id"].isna().any())
+# Evaluate the condition `employees_feed['department_id'].isna().any() or departments['department_id'].isna().any()` before entering this branch.
+if employees_feed["department_id"].isna().any() or departments["department_id"].isna().any():
+
+    # Stop with the explicit error shown when this condition is met.
+    raise ValueError("Handle missing department keys before joining")
+
+# COMMAND ----------
+
+display(employees_feed)
+display(departments)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### Compare keyed joins
+# MAGIC The same `on`, `validate`, and `indicator` arguments apply to each `how` value. The assertions check expected row counts and the `_merge` labels; they are specific to these sample records.
+
+# COMMAND ----------
+
+# Run the four key-based joins with the same keys and inspect their match indicators.
+join_results = {}
+
+# Process each join_type from ['inner', 'left', 'right', 'outer'].
+for join_type in ["inner", "left", "right", "outer"]:
+
+    # Set joined: join related rows using the declared key and join policy.
+    joined = employees_feed.merge(
+        departments, on="department_id", how=join_type,
+        validate="many_to_one", indicator=True
+    )
+
+    # Set join_results[join_type]: evaluate the expression shown below.
+    join_results[join_type] = joined
+
+    # Display the result of f'\n{join_type.upper()} join ({len(joined)} rows):\n' for inspection.
+    print(f"\n{join_type.upper()} join ({len(joined)} rows):\n", joined)
+
+# Verify the example's expected unmatched and matched cardinalities.
+assert {kind: len(frame) for kind, frame in join_results.items()} == {
+    "inner": 2, "left": 3, "right": 3, "outer": 4,
+}
+
+# Require `join_results['outer']['_merge'].value_counts().to_dict() == {'both': 2, 'left_only': 1, 'right_only': 1}`; stop if this invariant fails.
+assert join_results["outer"]["_merge"].value_counts().to_dict() == {
+    "both": 2, "left_only": 1, "right_only": 1,
+}
+
+# COMMAND ----------
+
+# inner_results=join_results["inner"]
+# type(inner_results)
+# summary_dict={Join_kind: len(Dataframe) for Join_kind, Dataframe in join_results.items()}
+# print(summary_dict)
+print(join_results)
+# type(join_results["outer"]["_merge"])
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### Build a planning grid with a cross join
+# MAGIC `how="cross"` forms all combinations without specifying `on`. Here two regions multiplied by three months gives six rows.
+
+# COMMAND ----------
+
+# Cross join two dimensions to generate every region/month planning combination.
+planning_regions = pd.DataFrame({"region": ["North", "South"]})
+
+# Set planning_months: construct a two-dimensional DataFrame.
+planning_months = pd.DataFrame({"month": ["2025-01", "2025-02", "2025-03"]})
+
+# Set planning_grid: join related rows using the declared key and join policy.
+planning_grid = planning_regions.merge(planning_months, how="cross")
+
+# Display Region-month planning grid together with the values supplied below.
+print("\nRegion-month planning grid:\n", planning_grid)
+
+# Require `len(planning_grid) == len(planning_regions) * len(planning_months) == 6`; stop if this invariant fails.
+assert len(planning_grid) == len(planning_regions) * len(planning_months) == 6
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 6. Clean and type the raw data without hiding problems
+# MAGIC Keep a raw copy for audit and make a working copy. A blank string becomes `pd.NA`; trim whitespace and standardize names and statuses. Convert quantities and prices with `to_numeric(errors="coerce")` and dates with `to_datetime(errors="coerce", utc=True)`. **Coercion is not a fix**: it turns unparseable input into missing values, so the next section must report and quarantine them.
+# MAGIC
+# MAGIC This example uses integer cents for money: binary floating-point prices are not reliable for financial totals. The demo accepts nonnegative prices with at most two decimal places. For larger amounts or more demanding decimal rules, use a decimal type and a defined rounding policy.
+# MAGIC
+# MAGIC **Arguments:** `insert(0, "source_row", range(...))` places row numbers in column position 0. `to_numeric(..., errors="coerce")` converts invalid text to missing rather than raising; `to_datetime(..., errors="coerce", utc=True)` also produces UTC timestamps. Coerced values must be reported and rejected below.
+
+# COMMAND ----------
+
+# Preserve the raw input and track each record's original CSV line for audit.
+work = raw_orders.copy()
+# display(work)
+num_cols=work.shape[1]
+# print(num_cols)
+# print(work.shape)
+# Call work.insert with the stated inputs.
+work.insert(num_cols, "source_row", range(1, len(work) + 1)) # ( insert(col_position,column_name, values))
+# work.insert(0, "source_row", range(1, len(work) + 1)) 
+# Set text_columns: collect the explicitly listed values.
+text_columns = ["order_id", "line_id", "customer_id", "order_ts", "product", "quantity", "unit_price", "status"]
+# Remove surrounding spaces and convert blank text into pandas missing values.
+for column in text_columns:
+
+    # Set work[column]: replace matching values using the given mapping or values.
+    work[column] = work[column].str.strip().replace("", pd.NA)
+# Standardize capitalization without overwriting the original raw DataFrame.
+work["product"] = work["product"].str.title()
+
+# Set work['status']: standardize text to lowercase.
+work["status"] = work["status"].str.lower()
+
+# COMMAND ----------
+
+display(work)
+
+# COMMAND ----------
+
+if "C001 "=="C001":
+    print("True")
+else:
+    print("False")
+
+# COMMAND ----------
+
+work.info()
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### Parse numbers and timestamps
+# MAGIC `errors="coerce"` converts invalid inputs to missing values for the later quality checks; it does not repair the original values. `utc=True` makes the parsed timestamp UTC-aware.
+
+# COMMAND ----------
+
+# Invalid numbers or dates become missing; subsequent quality rules reject them.
+work["quantity_num"] = pd.to_numeric(work["quantity"], errors="coerce")
+
+# Set work['price_num']: parse numeric values, preserving the stated error policy.
+work["price_num"] = pd.to_numeric(work["unit_price"], errors="coerce")
+
+# Set work['order_time']: parse timestamps, preserving the stated timezone and error policy.
+work["order_time"] = pd.to_datetime(work["order_ts"], errors="coerce", utc=True)
+work["order_time_IST"]=work["order_time"].dt.tz_convert("Asia/Kolkata")
+
+# Display the result of work[['source_row', 'order_id', 'product', 'quantity_num', 'price_num', 'order_time']] for inspection.
+print(work[["source_row", "order_id", "product", "quantity_num", "price_num", "order_time"]])
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Missing values, fill, and string tools
+# MAGIC Missing means *unknown*, not necessarily zero. `isna`/`notna` find missing values, `fillna` supplies a deliberate default, and `str` methods apply text operations. Only fill when a business rule justifies it: filling a missing price with zero would invent revenue. This isolated example does not alter our order pipeline.
+
+# COMMAND ----------
+
+# Demonstrate normalization and a deliberate fill without changing pipeline data.
+example = pd.DataFrame({"email": ["  A@EXAMPLE.COM ", None, "b@example.com"], "discount": [5, None, 0]})
+
+# Set example['email_clean']: standardize text to lowercase.
+example["email_clean"] = example["email"].str.strip().str.lower()
+# Record which values were missing before applying the example default.
+example["discount_was_missing"] = example["discount"].isna()
+
+# Set example['discount_for_demo']: replace missing values with the specified business default.
+example["discount_for_demo"] = example["discount"].fillna(0)
+
+print(example.fillna(0)) # to populate deafult values across all the fields at once
+
+# Display the current contents of example for inspection.
+print(example)
+
+# Display Missing by column together with the values supplied below.
+print("Missing by column:\n", example.isna().sum())
+
+# COMMAND ----------
+
+date='206-01-01'
+string='09:56:75'
+
+# COMMAND ----------
+
+display(example)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Drop or fill missing values deliberately
+# MAGIC `isnull`/`notnull` are aliases of `isna`/`notna`. `count()` counts nonmissing values **per column**, unlike `len(df)`, which counts rows. `dropna()` removes rows missing any column by default; `dropna(subset=[...])` limits the required fields. Dropping every row with an optional exit date would wrongly remove active employees.
+# MAGIC
+# MAGIC A default can be justified for an optional field, but do not fill unknown identifiers, dates, or salaries with invented business values. This example assigns the result of `fillna` instead of chained `df["column"].fillna(..., inplace=True)`, which does not reliably update the original DataFrame in modern pandas. Methods return a new object by default; `inplace=True` mutates the object it acts on and makes original data harder to audit.
+# MAGIC
+# MAGIC **Arguments:** `dropna()` removes rows missing any column; `dropna(subset=["employee_id"])` checks only the required key; `fillna(0)` replaces missing values with the specified scalar. The example keeps a missingness flag so that a filled zero remains auditable.
+
+# COMMAND ----------
+
+# Construct a separate HR staging example with required and optional attributes.
+employee_quality = pd.DataFrame({
+    "employee_id": ["E001", "E002", "E003", None],
+    "department": ["Engineering", "Operations", None, "Finance"],
+    "exit_date": [None, "2025-01-15", None, None],
+    "bonus_cents": [10000, None, 5000, None],
+})
+# Inspect null and non-null flags; count excludes nulls whereas len counts all rows.
+print("Exit-date missing flags:\n", employee_quality["exit_date"].isnull())
+
+# Display Exit-date present flags together with the values supplied below.
+print("Exit-date present flags:\n", employee_quality["exit_date"].notnull())
+
+print("Exit-date present flags:\n", employee_quality["exit_date"].notna())
+# Display Row count together with the values supplied below.
+print("Row count:", len(employee_quality), "| nonmissing counts:\n", employee_quality.count())
+
+# COMMAND ----------
+
+display(employee_quality)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### Choose required fields before dropping or filling
+# MAGIC Compare `dropna()` against `dropna(subset=["employee_id"])`. `copy()` creates a separate working DataFrame; `fillna(0)` applies the explicitly stated bonus assumption.
+
+# COMMAND ----------
+
+print(complete_rows)
+
+# COMMAND ----------
+
+# Compare strict removal with removal based only on the required employee ID.
+complete_rows = employee_quality.dropna()
+# complete_rows = employee_quality.dropna(subset=["employee_id","department"]) #removes null rows only if employee id is null
+
+# print(complete_rows)
+
+# Assign the result of `employee_quality.dropna(subset=['employee_id']).copy()` to keyed_rows.
+keyed_rows = employee_quality.dropna(subset=["employee_id"]).copy()
+
+# Display Rows after dropping any null together with the values supplied below.
+print("Rows after dropping any null:", len(complete_rows))
+
+# Display Rows with required ID together with the values supplied below.
+print("Rows with required ID:", len(keyed_rows))
+
+# Assume a documented demo rule: an absent optional bonus means no bonus.
+# Preserve the original value and record the missingness for auditing.
+keyed_rows["bonus_was_missing"] = keyed_rows["bonus_cents"].isna()
+
+# Set keyed_rows['bonus_for_reporting']: replace missing values with the specified business default.
+keyed_rows["bonus_for_reporting"] = keyed_rows["bonus_cents"].fillna(0)
+
+# Display the current contents of keyed_rows for inspection.
+print(keyed_rows)
+
+# Require `len(complete_rows) == 0 and len(keyed_rows) == 3`; stop if this invariant fails.
+assert len(complete_rows) == 0 and len(keyed_rows) == 3
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Update and filter safely
+# MAGIC `loc[row_label, column]` updates a particular cell or all rows matching a condition. For many rows, use a Boolean mask rather than a Python loop that edits or drops rows while iterating. A filter returns the rows retained; it does not delete anything from the raw feed unless you reassign the result.
+# MAGIC
+# MAGIC The example is a synthetic operational classification, not a judgment about employees. Derive a reporting category from salary and keep the original salary intact.
+
+# COMMAND ----------
+
+display(employees_feed)
+
+# COMMAND ----------
+
+display(employee_report)
+
+# COMMAND ----------
+
+# Work on a copy so the raw employee feed remains available for comparison.
+employee_report = employees_feed.copy()
+
+# Set employee_report['salary_band']: use the literal value shown.
+employee_report["salary_band"] = "standard"
+# Assign a label to every matching row in one operation using loc.
+employee_report.loc[employee_report["salary"] >= 85000, "salary_band"] = "high"
+# Correct one identified example field; the row label is 0 in this DataFrame.
+employee_report.loc[0, "employee_name"] = "Mira (verified)"
+# Retain standard-band rows in a new DataFrame instead of dropping during a loop.
+standard_band = employee_report.loc[employee_report["salary_band"].eq("standard")].copy()
+
+# Display Classified employees together with the values supplied below.
+print("Classified employees:\n", employee_report)
+
+# Display Standard-band employees together with the values supplied below.
+print("Standard-band employees:\n", standard_band)
+
+# Require `len(standard_band) == 1 and employees_feed.loc[0, 'employee_name'] == 'Mira'`; stop if this invariant fails.
+assert len(standard_band) == 1 and employees_feed.loc[0, "employee_name"] == "Mira"
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Mapping, regex extraction, and vectorization
+# MAGIC `map` translates codes through a lookup; unknown codes become missing and should be investigated. `str.extract` captures structured text into columns; unmatched strings become missing. Prefer built-in vectorized operations to a row-wise `apply` when possible: they are usually clearer and faster. `apply` is still useful for custom logic, as in the small quality-reason demonstration below.
+
+# COMMAND ----------
+
+# Extract the letters and digits from references matching the entire pattern.
+feed = pd.DataFrame({"source_ref": ["WEB-001", "APP-002", "bad-ref"], "channel": ["W", "A", "X"]})
+
+# Assign the result of `feed['source_ref'].str.extract('^([A-Z]+)-(\\d+)$')` to feed[['source', 'reference_number']].
+feed[["source", "reference_number"]] = feed["source_ref"].str.extract(r"^([A-Z]+)-(\d+)$")
+# Map known codes and flag unknown codes, which map to missing values.
+feed["channel_name"] = feed["channel"].map({"W": "Web", "A": "App"})
+
+# Set feed['unmapped_channel']: identify missing values.
+feed["unmapped_channel"] = feed["channel_name"].isna()
+
+# Display the current contents of feed for inspection.
+print(feed)
+
+# Display Investigate unmapped channels together with the values supplied below.
+print("Investigate unmapped channels:", int(feed["unmapped_channel"].sum()))
+
+# COMMAND ----------
+
+display(feed)
+# print(feed["source_ref"].str.extract(r"(\d+$)"))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 7. Data quality: explicit rules and quarantine
+# MAGIC A quality check answers a business question: **completeness** (keys present), **validity** (positive whole quantity, valid timestamp and price), **uniqueness** (one row per order line), and **referential integrity** (customer exists). Checks are not all interchangeable.
+# MAGIC
+# MAGIC We first remove **exact duplicate business rows**. This demo keeps the first file occurrence; in production preserve the duplicate in an audit stream and choose a deterministic rule based on trustworthy ingestion metadata. Conflicting records with the same business key are **not** silently removed: all of them will be quarantined below. A source row number points back to the CSV line, including its header.
+# MAGIC
+# MAGIC **Options:** `duplicated(subset=business_columns, keep="first")` compares just those columns and flags later occurrences. `keep=False`, used below for conflicting keys, flags every occurrence.
+
+# COMMAND ----------
+
+# Compare business fields only, excluding source_row so identical input lines match.
+# business_columns = text_columns
+business_columns=["customer_id"]
+# Set exact_duplicate: identify duplicate rows according to the specified keys.
+exact_duplicate = work.duplicated(subset=business_columns,keep="first")
+print(exact_duplicate)
+# Separate later copies for audit and keep the first occurrence for validation.
+duplicate_rows = work.loc[exact_duplicate].copy()
+
+# Assign the result of `work.loc[~exact_duplicate].copy()` to deduped.
+deduped = work.loc[~exact_duplicate].copy()
+
+# Display Input rows together with the values supplied below.
+print("Input rows:", len(work), "| exact duplicates removed:", len(duplicate_rows))
+
+# Display Duplicate source rows together with the values supplied below.
+print("Duplicate source rows:\n", duplicate_rows[["source_row", "order_id", "line_id"]])
+
+# COMMAND ----------
+
+display(work)
+display(deduped)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 8. Transform, derive, and classify
+# MAGIC Transform the accepted rows into analysis-ready types. Exact cents are derived from the validated price string; `partition` separates dollars and cents without a floating-point rounding decision. `assign` creates columns and `loc` applies business rules to matching rows. Status is retained: cancelled lines are accepted as valid records, but they must not be counted as completed revenue.
+# MAGIC
+# MAGIC **Arguments:** `astype("int64")` converts validated quantities and cents to integers. `assign(line_amount_cents=..., order_date=..., order_month=...)` creates named columns; each lambda receives the DataFrame. `strftime("%Y-%m")` formats year and month, and `.loc[condition, "line_size"]` updates only matching rows.
+
+# COMMAND ----------
+
+# Convert a validated decimal string to exact integer cents without float rounding.
+def price_to_cents(value):
+
+    # Assign the result of `value.partition('.')` to (dollars, _, cents).
+    dollars, _, cents = value.partition(".")
+    # Pad the fractional part so "25", "25.5", and "25.50" work consistently.
+    return int(dollars) * 100 + int((cents + "00")[:2])
+
+# COMMAND ----------
+
+#25.6 $ = 2560 cents
+dollar="25.66"
+dollars, _, cents = dollar.partition(".")
+print(int(dollars) * 100 + int((cents + "00")[:2]))
+# print(int(dollars) * 100 + int((cents)))
+
+string="66"+"00"
+sliced_string=string[:2]
+print(int(sliced_string))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### Derive amounts, dates, and categories
+# MAGIC `map(price_to_cents)` applies the converter to each validated price; `astype("int64")` specifies integer storage. Each named `assign` argument creates a new column. `loc` uses conditions to set the categories, applying the higher threshold last.
+
+# COMMAND ----------
+
+accepted = pd.DataFrame({
+    "order_id": [
+        "O1001",  # completed
+        "O1001",  # completed
+        "O1002",  # completed
+        "O1003"   # cancelled
+    ],
+    "line_id": [1, 2, 1, 1],
+    "product": ["Laptop", "Mouse", "Monitor", "Keyboard"],
+    "quantity_num": ["1", "2", "3", "10"],
+    "unit_price": ["750.00", "25.00", "215.00", "15.99"],
+    "status": ["completed", "completed", "completed", "cancelled"],
+    "region": ["North", "North", "South", "South"],
+    "order_time": pd.to_datetime([
+        "2026-11-01 10:30:00",
+        "2026-11-01 10:30:00",
+        "2026-11-05 14:15:00",
+        "2026-11-10 09:45:00"
+    ])
+})
+
+# COMMAND ----------
+
+# Convert cleaned values to analytical types and derive amount and date columns.
+accepted["quantity"] = accepted["quantity_num"].astype("int64")
+
+# Set accepted['unit_price_cents']: convert values to the specified dtype.
+accepted["unit_price_cents"] = accepted["unit_price"].map(price_to_cents).astype("int64")
+
+# Set accepted: derive the named output columns.
+accepted = accepted.assign(
+    line_amount_cents=lambda df: df["quantity"] * df["unit_price_cents"],
+    order_date=lambda df: df["order_time"].dt.date,
+    order_month=lambda df: df["order_time"].dt.strftime("%Y-%m"),
+)
+# accepted["line_amount_cents"]=accepted["quantity"] * accepted["unit_price_cents"]
+# Start with small, then overwrite matching rows from lower to higher thresholds.
+# Large lines also meet the medium condition, so applying large last is essential.
+accepted["line_size"] = "small"
+
+# Set accepted.loc[accepted['line_amount_cents'] >= 10000,...: use the literal value shown.
+accepted.loc[accepted["line_amount_cents"] >= 10000, "line_size"] = "medium"
+
+# Set accepted.loc[accepted['line_amount_cents'] >= 50000,...: use the literal value shown.
+accepted.loc[accepted["line_amount_cents"] >= 50000, "line_size"] = "large"
+
+# Display the result of accepted[['order_id', 'line_id', 'product', 'quantity', 'line_amount_cents', 'status', 'line_size']] for inspection.
+print(accepted[["order_id", "line_id", "product", "quantity", "line_amount_cents", "status", "line_size"]])
+
+# COMMAND ----------
+
+display(accepted)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Sorting, renaming, replacing, and indexing
+# MAGIC `sort_values` orders the display or determines the winner before a deliberate deduplication. `rename` clarifies a contract, `replace` maps known codes, and `set_index` creates an index for label-based lookups. Indexes are not necessarily unique; verify uniqueness if the use case requires it. This example operates on a copy.
+# MAGIC
+# MAGIC **Arguments:** `rename(columns={"order_id": "order_number"})` maps an old column name to a new one; `replace({...})` maps status values; `sort_values([...])` uses the listed sort keys; `set_index([...])` creates a multi-level row index.
+
+# COMMAND ----------
+
+# Create a separate presentation view without changing the accepted fact table.
+view = accepted.rename(columns={"order_id": "order_number","line_amount_cents": "total_line_amount"})
+# accepted.rename(columns={"order_id": "order_number","line_amount_cents": "total_line_amount"},inplace=True)
+# Set view['status_label']: replace matching values using the given mapping or values.
+view["status_label"] = view["status"].replace({"completed": "Completed", "cancelled": "Cancelled"})
+# Sort for readable output and use the order-line pair as a two-level index.
+view = view.sort_values(["order_number", "line_id"], ascending=[True, False]).set_index(["order_number", "line_id"])
+
+# Display the result of view[['product', 'status_label', 'line_amount_cents']] for inspection.
+print(view[["product", "status_label", "line_amount_cents"]])
+
+# Display Index unique together with the values supplied below.
+print("Index unique:", view.index.is_unique)
+
+# COMMAND ----------
+
+print(view)
+
+# COMMAND ----------
+
+view.info()
+
+# COMMAND ----------
+
+view_2=accepted
+
+# COMMAND ----------
+
+display(view)
+
+# COMMAND ----------
+
+# view.loc[("O1001", 1), "product"] = "laptop"
+
+view.loc[("O1001", 2), "product"]
+
+# view.loc["O1001"]
+
+# COMMAND ----------
+
+print(id(accepted))
+print(id(view))
+print(id(view_2))
+
+# COMMAND ----------
+
+view_2.rename(columns={"order_id": "order_number","line_amount_cents": "total_line_amount"},inplace=True)
+print(id(accepted))
+print(id(view))
+print(id(view_1))
+
+# COMMAND ----------
+
+display(accepted)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Explicit duplicate removal, multi-column sort, and casting
+# MAGIC `duplicated` flags repeated rows; `drop_duplicates` returns a new DataFrame by default. Choose a subset and winner only when the business has defined a safe deduplication policy. This demo removes only identical rows; the order pipeline above separately rejects conflicting business keys.
+# MAGIC
+# MAGIC `sort_values` accepts one direction per column and `na_position` for missing sort keys. `astype("string")` produces pandas' nullable string dtype, preserving missing values; it does not prove a value is a valid business identifier.
+# MAGIC
+# MAGIC **Options:** `ignore_index=True` resets labels when stacking; `ascending=[True, False]` sorts the first key ascending and the second descending; `na_position="first"` puts missing sort keys first. `drop_duplicates()` uses all columns and keeps the first exact row by default.
+
+# COMMAND ----------
+
+# Set employee_copies: combine the specified pandas objects.
+employee_copies = pd.concat([employees_feed, employees_feed.iloc[[0]]], ignore_index=True)
+# Show the duplicate flag before removing later exact copies of entire rows.
+print("Duplicate flags:\n", employee_copies.duplicated())
+
+# Assign the result of `employee_copies.drop_duplicates().copy()` to unique_employees.
+unique_employees = employee_copies.drop_duplicates().copy()
+# Demonstrate different sort directions and explicitly place missing salaries first.
+employee_order = unique_employees.sort_values(
+    ["department_id", "salary"], ascending=[True, False], na_position="first"
+)
+# Cast a copy of the numeric salary for text-oriented export or comparison.
+employee_order["salary_text"] = employee_order["salary"].astype("string")
+
+# Display Sorted, deduplicated employees together with the values supplied below.
+print("Sorted, deduplicated employees:\n", employee_order)
+
+# Display String dtype together with the values supplied below.
+print("String dtype:", employee_order["salary_text"].dtype)
+
+# Require `len(employee_copies) == 4 and len(employee_order) == 3`; stop if this invariant fails.
+assert len(employee_copies) == 4 and len(employee_order) == 3
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 9. Aggregate with the right grain
+# MAGIC Revenue is counted for **completed** lines only. `groupby(...).agg(...)` produces a smaller table at a new grain: one row per region and month. `sum` counts line amounts; `nunique` counts distinct orders so an order with two lines is counted once. `transform` returns a value aligned to every original row, useful for each line's share of its region's revenue.
+# MAGIC
+# MAGIC The examples use cents for accurate arithmetic. An order spanning multiple regions could be counted once **in each region**, so summing regional distinct-order counts would not necessarily give global distinct orders.
+# MAGIC
+# MAGIC **Options:** `groupby(["region", "order_month"], as_index=False, dropna=False)` makes the keys regular output columns and retains missing-key groups. `agg(revenue_cents=("line_amount_cents", "sum"), ...)` names each output and identifies its input column and aggregation. `size` counts rows; `nunique` counts distinct nonmissing order IDs; `transform("sum")` broadcasts each group total back to its original rows.
+
+# COMMAND ----------
+
+# Cancelled lines are valid records but do not contribute to completed revenue.
+completed = accepted.loc[accepted["status"].eq("completed")].copy()
+# Collapse lines into region/month groups and name each output metric.
+region_month = (completed.groupby(["region", "order_month"], as_index=False, dropna=False)
+                .agg(revenue_cents=("line_amount_cents", "sum"),
+                     order_count=("order_id", "nunique"),
+                     line_count=("line_id", "size"),
+                     units=("quantity", "sum")))
+# transform repeats the regional total on each line so a line share can be computed.
+completed["region_total_cents"] = completed.groupby("region")["line_amount_cents"].transform("sum")
+
+# Set completed['region_share']: combine the stated values or conditions using the shown operator.
+completed["region_share"] = completed["line_amount_cents"] / completed["region_total_cents"]
+
+# Display Region/month metrics together with the values supplied below.
+print("Region/month metrics:\n", region_month)
+
+# Display Line share together with the values supplied below.
+print("Line share:\n", completed[["order_id", "line_id", "region", "region_share"]])
+# Confirm the expected revenue and distinct-order count for this fixture.
+
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Descriptive statistics and grouped summaries
+# MAGIC Mean is the arithmetic average; median is the middle value; mode returns the most frequent value(s), so it is a Series and ties are possible. Sum totals values, while `min`, `max`, and `count` describe a group. These functions typically skip missing values; `count` is not the same as the number of rows when values are missing. For money, use integer cents or an appropriate decimal type and apply a defined rounding policy.
+# MAGIC
+# MAGIC This example groups a synthetic employee feed by department. In real HR data, use access controls and avoid publishing small groups or sensitive salary information without approval.
+# MAGIC
+# MAGIC **Options:** `groupby("department_id", as_index=False)` retains the department as a column. Each named `agg` argument, such as `minimum_salary=("salary", "min")`, specifies an output name, source column, and operation; `count` excludes missing values.
+
+# COMMAND ----------
+
+# Summarize the numeric salary column and show all modes, including ties.
+salary = employees_feed["salary"]
+
+# Display Salary mean together with the values supplied below.
+print("Salary mean:", salary.mean(), "| median:", salary.median(), "| sum:", salary.sum())
+
+# Display Department mode(s) together with the values supplied below.
+print("Department mode(s):\n", employees_feed["department_id"].mode())
+# Named aggregations state which input column and statistic produces each result.
+department_summary = employees_feed.groupby("department_id", as_index=False).agg(
+    minimum_salary=("salary", "min"),
+    maximum_salary=("salary", "max"),
+    total_salary=("salary", "sum"),
+    known_salary_count=("salary", "count"),
+    employee_count=("employee_id", "count"),
+)
+
+# Display Department summaries together with the values supplied below.
+print("Department summaries:\n", department_summary)
+
+# Require `salary.sum() == 245000 and salary.median() == 85000`; stop if this invariant fails.
+assert salary.sum() == 245000 and salary.median() == 85000
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 10. Window-style operations and time
+# MAGIC A SQL window computes a value for each row without collapsing the rows. In pandas, sort deterministically and use `groupby` with  `cumsum`, or `shift`. Here the grouping is **per customer**, and timestamps plus keys break ties. `shift` finds the previous completed line, not necessarily the previous order.
+# MAGIC
+# MAGIC Timestamps were parsed as UTC earlier, which avoids ambiguous local daylight-saving times. Convert a UTC timestamp to a business timezone before deriving a local reporting date; never assume a naive timestamp is UTC without an upstream contract.
+# MAGIC
+# MAGIC **Options:** `sort_values([...])` supplies a deterministic order; `groupby("customer_id", sort=False)` groups customers without sorting group keys. `shift()` defaults to one preceding row within each group. `tz_convert("Asia/Kolkata")` changes the displayed timezone, not the underlying instant.
+
+# COMMAND ----------
+
+df = pd.DataFrame(
+    {
+        "sale_date": [
+            "2025-01-01",
+            "2025-01-02",
+            "2025-01-03",
+            "2025-01-01",
+            "2025-01-02",
+            "2025-01-03",
+        ],
+        "region": [
+            "North",
+            "North",
+            "North",
+            "South",
+            "South",
+            "South",
+        ],
+        "sales": [100, 200, 200, 150, 300, 400],
+    }
+)
+
+# Convert the date column to datetime
+df["sale_date"] = pd.to_datetime(df["sale_date"])
+
+# Sort data before many window calculations
+# df = df.sort_values(["region", "sale_date"])
+
+print(df.sort_values("sales",inplace=True))
+
+print(df)
+
+
+# COMMAND ----------
+
+# ===========================================================
+# 1. PARTITION TOTAL
+# SQL:
+# SUM(sales) OVER(PARTITION BY region)
+# ===========================================================
+
+# Compute total sales for each region and copy
+# the region total back onto every row.
+
+df["region_total"] = (
+    df.groupby("region")["sales"]
+      .transform("sum")
+)
+
+print(df[["region", "sales", "region_total"]])
+
+
+
+# ===========================================================
+# 2. ROW NUMBER
+# SQL:
+# ROW_NUMBER() OVER(
+#     PARTITION BY region
+#     ORDER BY sales DESC
+# )
+# ===========================================================
+
+# First sort by region and sales descending
+tmp = df.sort_values(["region", "sales"], ascending=[True, False])
+
+# method='first' gives unique numbers even for ties
+tmp["row_number"] = (
+    tmp.groupby("region")["sales"]
+       .rank(method="first", ascending=False)
+       .astype(int)
+)
+
+print("2. Row Number")
+print(tmp[["region", "sales", "row_number"]])
+
+
+
+# ===========================================================
+# 3. RANK
+# SQL:
+# RANK() OVER(PARTITION BY region ORDER BY sales DESC)
+# ===========================================================
+
+tmp["rank"] = (
+    tmp.groupby("region")["sales"]
+       .rank(method="min", ascending=False)
+       .astype(int)
+)
+
+print("3. Rank")
+print(tmp[["region", "sales", "rank"]])
+
+
+
+# ===========================================================
+# 4. DENSE RANK
+# SQL:
+# DENSE_RANK() OVER(...)
+# ===========================================================
+
+tmp["dense_rank"] = (
+    tmp.groupby("region")["sales"]
+       .rank(method="dense", ascending=False)
+       .astype(int)
+)
+
+print("4. Dense Rank")
+print(tmp[["region", "sales", "dense_rank"]])
+print()
+
+
+
+# COMMAND ----------
+
+
+# ===========================================================
+# 5. LAG
+# SQL:
+# LAG(sales, 1)
+# OVER(PARTITION BY region ORDER BY sale_date)
+# ===========================================================
+
+df["previous_sales"] = (
+    df.groupby("region")["sales"]
+      .shift(1)
+)
+
+print("5. Lag")
+print(df[["region", "sale_date", "sales", "previous_sales"]])
+print()
+
+
+# ===========================================================
+# 6. LEAD
+# SQL:
+# LEAD(sales, 1)
+# OVER(PARTITION BY region ORDER BY sale_date)
+# ===========================================================
+
+df["next_sales"] = (
+    df.groupby("region")["sales"]
+      .shift(-1)
+)
+
+print("6. Lead")
+print(df[["region", "sale_date", "sales", "next_sales"]])
+print()
+
+
+# ===========================================================
+# 7. RUNNING TOTAL
+# SQL:
+# SUM(sales) OVER(
+#     PARTITION BY region
+#     ORDER BY sale_date
+#     ROWS UNBOUNDED PRECEDING
+# )
+# ===========================================================
+
+df["running_total"] = (
+    df.groupby("region")["sales"]
+      .cumsum()
+)
+
+print("7. Running Total")
+print(df[["region", "sales", "running_total"]])
+print()
+
+
+
+# ===========================================================
+# 8. ROLLING 2-DAY AVERAGE
+# SQL equivalent:
+# AVG(sales)
+# OVER(
+#   PARTITION BY region
+#   ORDER BY sale_date
+#   ROWS BETWEEN 1 PRECEDING AND CURRENT ROW
+# )
+# ===========================================================
+
+df["rolling_avg_2_rows"] = (
+    df.groupby("region")["sales"]
+      .rolling(window=2)
+      .mean()
+      .reset_index(level=0, drop=True)
+)
+
+print("8. Rolling Average")
+print(df[["region", "sales", "rolling_avg_2_rows"]])
+print()
+
+
+# ===========================================================
+# Final DataFrame
+# ===========================================================
+
+print("Final DataFrame")
+print(df)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 15. Write common data-engineering file formats
+# MAGIC A delivery contract determines the format: **CSV and delimited text** for simple interchange, **JSON and JSON Lines** for APIs and events, **Excel** for spreadsheet users, **Parquet and ORC** for columnar analytics, and **Feather** for fast Arrow-based interchange. The same small region/month aggregate is written to each format and read back for verification. Inputs remain in the input volume; output and verification reads use the configured output volume.
+# MAGIC
+# MAGIC Every output gets a unique filename and is opened in exclusive-create mode; a collision fails instead of overwriting. Rerunning these cells creates additional files. These small driver-side examples are not transactional multi-file writes: if a cell fails, previous or partially written files may remain. Production pipelines need secure storage, explicit schemas, idempotency, monitoring, retention, and a suitable transactional sink.
+# MAGIC
+# MAGIC Run the setup cell below once before the individual format cells. The run ID groups their filenames; rerun the setup cell to create a fresh set. `reset_index(drop=True)` removes old index labels for comparison.
+# MAGIC
+# MAGIC **Format caveats:** CSV, text, and ordinary JSON do not preserve full pandas types; Excel can alter types and has spreadsheet limits.
+
+# COMMAND ----------
+
+# Define a run identifier for related output files. This is not a transaction ID.
+export_run_id = uuid4().hex
+
+# Give each file a unique name and keep output paths under the configured directory.
+def export_path(suffix):
+
+    # Return the computed value to the caller.
+    return output_dir / f"completed_region_month_{export_run_id}.{suffix}"
+
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### CSV and delimited text
+# MAGIC `to_csv` writes both CSV and other delimited text: `sep` selects the delimiter. `index=False` keeps the pandas index out of the file. UTF-8 is explicit, and the sample readers restore string identifiers so a field such as `001` would not become `1`. For compressed batch transfers, `.csv.gz` with `compression="gzip"` saves space. Quoting is still important when field values contain delimiters or newlines.
+# MAGIC
+# MAGIC #### 15.1 CSV: comma-separated output
+# MAGIC `to_csv(path, index=False, mode="x", encoding="utf-8")`: `path` is the output filename, `index=False` excludes pandas row labels, `mode="x"` fails if the file exists, and `encoding` controls text bytes. `read_csv(path, dtype=text_dtypes, encoding="utf-8")` restores the two identifier columns as strings. Predict the output header before running the cell.
+
+# COMMAND ----------
+
+# Use exclusive creation so neither existing outputs nor source files are overwritten.
+text_dtypes = {"region": "string", "order_month": "string"}
+
+# Assign the result of `export_path('csv')` to csv_path.
+csv_path = export_path("csv")
+
+# Write delimited text using the specified destination and options.
+region_month.to_csv(csv_path, index=False, mode="x", encoding="utf-8")
+
+
+# Display CSV output together with the values supplied below.
+print("CSV output:", csv_path)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### 15.2 TSV: tab-separated output
+# MAGIC `sep="\t"` changes the delimiter to a tab on both write and read. The same `index=False`, `mode="x"`, `encoding="utf-8"` and `dtype` options have the meanings described for CSV.
+
+# COMMAND ----------
+
+# A tab-separated file is still produced with to_csv; only the delimiter changes.
+tsv_path = export_path("tsv")
+
+# Write delimited text using the specified destination and options.
+region_month.to_csv(tsv_path, sep="\t", index=False, mode="x", encoding="utf-8")
+
+# Display TSV output together with the values supplied below.
+print("TSV output:", tsv_path)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### 15.3 Pipe-delimited text
+# MAGIC `sep="|"` uses a pipe between fields. The `.txt` extension does not determine the separator: the producer and consumer must agree on it. `mode="x"` still prevents overwrites.
+
+# COMMAND ----------
+
+# A pipe-delimited text feed is common when a downstream system expects a .txt file.
+pipe_path = export_path("txt")
+
+# Write delimited text using the specified destination and options.
+region_month.to_csv(pipe_path, sep="|", index=False, mode="x", encoding="utf-8")
+
+# Display Pipe output together with the values supplied below.
+print("Pipe output:", pipe_path)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### 15.4 Gzip-compressed CSV
+# MAGIC `compression="gzip"` compresses on write and decompresses on read. The `.csv.gz` suffix signals the expected format; specifying the option explicitly makes the contract visible. `index`, `mode`, `encoding`, and `dtype` work as above.
+
+# COMMAND ----------
+
+# Gzip compresses the same CSV data; specify compression on both write and read.
+gzip_path = export_path("csv.gz")
+
+# Write delimited text using the specified destination and options.
+region_month.to_csv(gzip_path, index=False, encoding="utf-8", compression="gzip")
+
+# Display Compressed CSV output together with the values supplied below.
+print("Compressed CSV output:", gzip_path)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### JSON and JSON Lines
+# MAGIC `orient="records"` represents each row as a JSON object; without `lines=True` the output is a JSON array, suitable for a small API payload. With `lines=True`, each line is a separate object, often convenient for event and log ingestion. The corresponding reader must use the same `lines` setting. JSON number and date handling depends on the consumer; document the contract.
+# MAGIC
+# MAGIC #### 15.5 JSON array
+# MAGIC `path.open("x", encoding="utf-8")` exclusively creates a text file. `to_json(file, orient="records", indent=2)` writes a list of row objects, pretty-printed with two-space indentation. `read_json(path, orient="records", dtype=text_dtypes)` reads that shape and restores string types.
+
+# COMMAND ----------
+
+# Pass an exclusively created text file handle to prevent overwriting.
+json_path = export_path("json")
+
+region_month.to_json(json_path,orient="records", indent=2)
+
+# Display JSON output together with the values supplied below.
+print("JSON output:", json_path)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### 15.6 JSON Lines
+# MAGIC `orient="records", lines=True` writes one JSON object per line. The reader also needs `lines=True`, or it will expect a single JSON document. The file is created with `open("x", encoding="utf-8")`, and `dtype` controls the identifier columns when reading.
+
+# COMMAND ----------
+
+# JSON Lines has one record per line, rather than one enclosing array.
+jsonl_path = export_path("jsonl")
+
+region_month.to_json(jsonl_path, orient="records", lines=True)
+
+# Display JSON outputs together with the values supplied below.
+print("JSON outputs:", json_path, jsonl_path, sep="\n")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### 15.7 Excel workbook
+# MAGIC Excel is useful for sharing small reports with business users, not for large-scale distributed processing. The workbook contains two named sheets: the aggregate and the lookup targets. Unity Catalog volumes do not support the non-sequential writes needed to build an Excel ZIP archive directly. We build this **small** workbook with `ExcelWriter` and `openpyxl` in memory, then write the finished bytes sequentially to the volume. This creates no temporary directory or local source file, but memory usage grows with workbook size.
+
+# COMMAND ----------
+
+# excel_path = export_path("xlsx")
+
+# Sheet 1 data
+employees = pd.DataFrame(
+    {
+        "employee_id": ["E001", "E002", "E003"],
+        "employee_name": ["Mira", "Omar", "Ravi"],
+        "salary": [70000, 85000, 90000],
+    }
+)
+
+# Sheet 2 data
+departments = pd.DataFrame(
+    {
+        "department_id": ["D10", "D20", "D30"],
+        "department_name": ["Engineering", "Finance", "HR"],
+    }
+)
+
+# Create Excel file with multiple sheets
+with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
+
+    # Write first DataFrame to Employees sheet
+    employees.to_excel(
+        writer,
+        sheet_name="Employees",
+        index=False,
+    )
+
+    # Write second DataFrame to Departments sheet
+    departments.to_excel(
+        writer,
+        sheet_name="Departments",
+        index=False,
+    )
+
+print("Excel file created successfully: company_report.xlsx")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Parquet
+# MAGIC Parquet is a common columnar format for lakehouse analytics; compression and selecting only needed columns can reduce I/O. 
+# MAGIC
+# MAGIC Formats and versions can differ in type support. Test timestamps, decimals, nullable fields, and schema evolution with your actual reader. Files written by pandas are single-driver examples; use Spark-native writes for distributed datasets. A Parquet file is not a Delta table: Delta requires its transaction log.
+# MAGIC
+# MAGIC #### 15.8 Parquet
+# MAGIC . `to_parquet(file, engine="pyarrow", compression="snappy", index=False)` chooses the engine, compression codec, and excludes the index. 
+
+# COMMAND ----------
+
+# Write columnar files to exclusive binary handles and read each one back.
+parquet_path = export_path("parquet")
+
+region_month.to_parquet(parquet_path, engine="pyarrow", compression="snappy", index=False)
+
+# Display Parquet output together with the values supplied below.
+print("Parquet output:", parquet_path)
